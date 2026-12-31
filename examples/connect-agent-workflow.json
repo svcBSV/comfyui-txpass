@@ -1,0 +1,49 @@
+{
+  "last_node_id": 1,
+  "last_link_id": 0,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "TxpassConnectAgent",
+      "pos": [
+        120,
+        160
+      ],
+      "size": [
+        340,
+        120
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "connection",
+          "type": "TXPASS_CONNECTION",
+          "links": null
+        },
+        {
+          "name": "status",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "TxpassConnectAgent"
+      },
+      "widgets_values": [
+        "imprintai-api",
+        "default",
+        ""
+      ]
+    }
+  ],
+  "links": [],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "notes": "Example workflow: connect the TXPASS_CONNECTION output to any publisher node that supports Txpass."
+  },
+  "version": 0.4
+}

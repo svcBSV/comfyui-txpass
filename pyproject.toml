@@ -1,0 +1,20 @@
+[project]
+name = "comfyui-txpass"
+description = "Publisher-neutral Txpass agent connection node for ComfyUI workflows (delegated passkey-approved sessions, no API keys in workflows)."
+version = "0.1.0"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31.0",
+    "cryptography>=42.0.0",
+]
+
+[project.urls]
+Homepage = "https://txpass.app"
+Repository = "https://github.com/svcBSV/comfyui-txpass"
+
+[tool.comfy]
+PublisherId = "perpetualdataplatforms"
+DisplayName = "Txpass"
+Icon = ""
