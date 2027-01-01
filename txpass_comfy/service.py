@@ -7,6 +7,7 @@ formatting behave identically in every path.
 
 from __future__ import annotations
 
+import difflib
 import json as _json
 import os
 import socket
@@ -29,6 +30,7 @@ from .storage import (
     load_state,
     profile_dir,
     profile_lock,
+    SLUG_RE,
     save_state,
     validate_slug,
 )
@@ -153,6 +155,123 @@ def _fetch_products_catalog(
     with _PRODUCTS_CACHE_LOCK:
         _PRODUCTS_CACHE[fac_url] = (t, entries)
     return entries
+
+
+MAX_PRODUCT_NAME_CHARS = 80
+
+
+def _clean_display_name(value: Any, fallback: str) -> str:
+    """Return a short, single-line display name safe to show in the panel."""
+    if not isinstance(value, str):
+        return fallback
+    cleaned = " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
+    if not cleaned:
+        return fallback
+    if len(cleaned) > MAX_PRODUCT_NAME_CHARS:
+        cleaned = cleaned[: MAX_PRODUCT_NAME_CHARS - 1].rstrip() + "\u2026"
+    return cleaned
+
+
+def _allows_agents(entry: Mapping[str, Any]) -> bool:
+    """True unless the product's policy disables agent sessions (allow_delegation=false)."""
+    delegation = entry.get("delegation")
+    if isinstance(delegation, Mapping) and delegation.get("allow_delegation") is False:
+        return False
+    return True
+
+
+def agent_ready_products(entries: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Catalog entries an agent can connect to, as {slug, name}, sorted by name.
+
+    A product is listed when its slug is valid for the node and it does not
+    disable agent sessions. Products without recommended_scopes are kept:
+    an empty list only means "no recommendation", and the connect request
+    then asks for the product's full route scope.
+    """
+    out: dict[str, dict[str, str]] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        slug = entry.get("product")
+        if not isinstance(slug, str):
+            continue
+        slug = slug.strip()
+        if not slug or not SLUG_RE.match(slug) or slug in out:
+            continue
+        if not _allows_agents(entry):
+            continue
+        out[slug] = {"slug": slug, "name": _clean_display_name(entry.get("name"), slug)}
+    return sorted(out.values(), key=lambda p: (p["name"].casefold(), p["slug"]))
+
+
+def list_agent_products(
+    *,
+    http_session: requests.Session | None = None,
+) -> dict[str, Any]:
+    """Product list for the Connect panel picker.
+
+    Returns {"products": [{slug, name}], "message": str}. On a facilitator
+    error the list is empty and the message tells the user to type the slug.
+    """
+    fac_url = facilitator_url()
+    http = http_session if http_session is not None else requests.Session()
+    entries = _fetch_products_catalog(fac_url, http, use_cache=True)
+    if entries is None:
+        return {
+            "products": [],
+            "message": "Could not load the product list from Txpass. Type the product slug instead.",
+        }
+    products = agent_ready_products(entries)
+    if not products:
+        return {
+            "products": [],
+            "message": "No products that accept agents are listed on Txpass right now. Type the product slug instead.",
+        }
+    return {"products": products, "message": ""}
+
+
+def suggest_product(prod: str, entries: list[dict[str, Any]]) -> dict[str, str] | None:
+    """Closest agent-ready product to a mistyped slug or name, or None."""
+    query = (prod or "").strip().casefold()
+    if not query:
+        return None
+    candidates = agent_ready_products(entries)
+    if not candidates:
+        return None
+
+    # Prefix match first (e.g. "imprint" -> "imprintai-api"); ties go to the first name.
+    if len(query) >= 3:
+        prefix_hits = [
+            c
+            for c in candidates
+            if c["slug"].casefold().startswith(query) or c["name"].casefold().startswith(query)
+        ]
+        if prefix_hits:
+            return prefix_hits[0]
+
+    best: dict[str, str] | None = None
+    best_score = 0.0
+    for c in candidates:
+        for key in (c["slug"], c["name"]):
+            score = difflib.SequenceMatcher(None, query, key.casefold()).ratio()
+            if score > best_score:
+                best_score = score
+                best = c
+    if best is not None and best_score >= 0.6:
+        return best
+    return None
+
+
+def unknown_product_message(prod: str, entries: list[dict[str, Any]] | None) -> str:
+    """Helpful unknown_product message, with a 'Did you mean' hint when close."""
+    base = f"Product {prod!r} was not found on Txpass."
+    suggestion = suggest_product(prod, entries or [])
+    if suggestion is not None:
+        label = suggestion["slug"]
+        if suggestion["name"] != suggestion["slug"]:
+            label = f"{suggestion['slug']} ({suggestion['name']})"
+        return f"{base} Did you mean {label}? Pick it from the product list, or check the slug with the publisher."
+    return f"{base} Pick a product from the product list, or check the slug with the publisher."
 
 
 def clear_products_cache() -> None:
@@ -737,7 +856,7 @@ def connect_agent(
         if entry is None:
             raise TxpassError(
                 "unknown_product",
-                f"Product {prod!r} was not found on the Txpass facilitator.",
+                unknown_product_message(prod, entries),
             )
 
         recommended_scopes = entry.get("recommended_scopes") or []

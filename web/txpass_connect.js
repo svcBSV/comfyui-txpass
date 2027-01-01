@@ -91,6 +91,35 @@ function attachTxpassPanel(node) {
     "overflow: hidden",
   ].join("; ");
 
+  const pickerRow = document.createElement("div");
+  pickerRow.className = "txpass-picker-row";
+  pickerRow.style.cssText = "display: flex; gap: 6px; align-items: center;";
+  const pickerLabel = document.createElement("span");
+  pickerLabel.textContent = "Product";
+  pickerLabel.style.cssText = "color: #9ca3af; white-space: nowrap;";
+  const picker = document.createElement("select");
+  picker.className = "txpass-product-picker";
+  picker.setAttribute("aria-label", "Choose a Txpass product");
+  picker.title = "Choose a product, or type its slug in the product field above";
+  picker.style.cssText = [
+    "flex: 1 1 auto",
+    "min-width: 0",
+    "padding: 3px 6px",
+    "border-radius: 4px",
+    "border: 1px solid #444",
+    "background: #131318",
+    "color: #e5e7eb",
+    "font-size: 12px",
+  ].join("; ");
+  pickerRow.appendChild(pickerLabel);
+  pickerRow.appendChild(picker);
+  root.appendChild(pickerRow);
+
+  const pickerNote = document.createElement("div");
+  pickerNote.className = "txpass-picker-note";
+  pickerNote.style.cssText = "display: none; color: #9ca3af; font-size: 11px; line-height: 1.35;";
+  root.appendChild(pickerNote);
+
   const statusLine = document.createElement("div");
   statusLine.className = "txpass-status-line";
   statusLine.style.cssText = "font-weight: 600; line-height: 1.35; word-break: break-word;";
@@ -144,7 +173,8 @@ function attachTxpassPanel(node) {
   });
   if (widget) {
     widget.computeSize = (width) => {
-      const h = currentStatus.state === "pending" ? 132 : confirmingReset ? 128 : 88;
+      const base = currentStatus.state === "pending" ? 132 : confirmingReset ? 128 : 88;
+      const h = base + 30 + (pickerNote.style.display === "none" ? 0 : 18);
       return [Math.max(width || 340, 320), h];
     };
   }
@@ -157,6 +187,8 @@ function attachTxpassPanel(node) {
   let countdownTimer = null;
   let debounceTimer = null;
   let reqSeq = 0;
+  let pickerProducts = [];
+  let pickerLoading = false;
 
   let currentStatus = {
     state: "not_connected",
@@ -167,6 +199,82 @@ function attachTxpassPanel(node) {
     docs_url: null,
     message: "Not connected",
   };
+
+  function setProductWidget(slug) {
+    const w = (node.widgets || []).find((item) => item && item.name === "product");
+    if (!w) return;
+    w.value = slug;
+    if (typeof w.callback === "function") {
+      w.callback(slug, app.canvas, node);
+    } else {
+      scheduleInputRefresh();
+    }
+    node.setDirtyCanvas?.(true, true);
+  }
+
+  function renderPicker() {
+    const current = getInputs().product;
+    picker.textContent = "";
+    const addOption = (value, text) => {
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = text;
+      picker.appendChild(opt);
+    };
+
+    const known = pickerProducts.some((item) => item.slug === current);
+    if (!current) {
+      addOption("", pickerProducts.length ? "Choose a product\u2026" : "Choose a product, or type its slug");
+    } else if (!known) {
+      addOption(current, current + " (typed)");
+    }
+    for (const item of pickerProducts) {
+      const text = item.name && item.name !== item.slug ? item.name + " (" + item.slug + ")" : item.slug;
+      addOption(item.slug, text);
+    }
+    picker.value = current || "";
+    picker.disabled = pickerLoading && pickerProducts.length === 0;
+  }
+
+  async function loadProducts() {
+    if (disposed || pickerLoading) return;
+    pickerLoading = true;
+    renderPicker();
+    try {
+      const data = await postTxpass("/txpass/products", {});
+      if (disposed) return;
+      const list = Array.isArray(data.products) ? data.products : [];
+      pickerProducts = list
+        .filter((item) => item && typeof item.slug === "string" && item.slug)
+        .map((item) => ({
+          slug: item.slug,
+          name: typeof item.name === "string" && item.name ? item.name : item.slug,
+        }));
+      const note = typeof data.message === "string" ? data.message : "";
+      pickerNote.textContent = pickerProducts.length ? "" : note;
+      pickerNote.style.display = pickerNote.textContent ? "block" : "none";
+    } catch {
+      if (disposed) return;
+      pickerProducts = [];
+      pickerNote.textContent = "Could not load the product list. Type the product slug instead.";
+      pickerNote.style.display = "block";
+    } finally {
+      pickerLoading = false;
+      if (!disposed) {
+        renderPicker();
+        render();
+      }
+    }
+  }
+
+  picker.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+  picker.addEventListener("mousedown", (ev) => ev.stopPropagation());
+  picker.addEventListener("change", (ev) => {
+    ev.stopPropagation();
+    const slug = String(picker.value || "").trim();
+    if (!slug || slug === getInputs().product) return;
+    setProductWidget(slug);
+  });
 
   function getWidgetValue(name, fallback = "") {
     const w = (node.widgets || []).find((item) => item && item.name === name);
@@ -237,6 +345,7 @@ function attachTxpassPanel(node) {
   }
 
   function render() {
+    renderPicker();
     controlsRow.textContent = "";
     confirmRow.textContent = "";
     confirmRow.style.display = "none";
@@ -244,7 +353,7 @@ function attachTxpassPanel(node) {
 
     const { product } = getInputs();
     if (!product) {
-      statusLine.textContent = "Not connected · enter a product slug";
+      statusLine.textContent = "Not connected · choose a product or enter its slug";
       statusLine.style.color = "#9ca3af";
       const connectBtn = makeButton("Connect", { primary: true });
       connectBtn.disabled = true;
@@ -610,6 +719,7 @@ function attachTxpassPanel(node) {
 
   render();
   refreshStatus({ silent: true });
+  loadProducts();
 }
 
 app.registerExtension({

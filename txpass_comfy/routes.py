@@ -4,6 +4,7 @@ Endpoints registered on PromptServer.instance.routes:
   - POST /txpass/connect  {product, profile, label}
   - POST /txpass/status   {product, profile}
   - POST /txpass/reset    {product, profile}
+  - POST /txpass/products {}  (agent-ready products for the picker)
 
 Security controls:
   - Accepts only same-origin application/json POST requests.
@@ -21,7 +22,13 @@ from urllib.parse import urlsplit
 import requests
 
 from .errors import TxpassError
-from .service import connect_agent, get_status, make_public_status, reset_connection
+from .service import (
+    connect_agent,
+    get_status,
+    list_agent_products,
+    make_public_status,
+    reset_connection,
+)
 
 
 def _normalize_origin_pair(scheme: str, host: str) -> tuple[str, str, int] | None:
@@ -112,7 +119,7 @@ def register_routes(
     http_session_factory: Callable[[], requests.Session] | None = None,
     now_fn: Callable[[], int] | None = None,
 ) -> None:
-    """Register /txpass/connect, /txpass/status, and /txpass/reset on an aiohttp RouteTableDef."""
+    """Register /txpass/connect, /txpass/status, /txpass/reset, and /txpass/products."""
     from aiohttp import web
 
     def _make_session() -> requests.Session | None:
@@ -222,3 +229,18 @@ def register_routes(
             status_code, payload = _sanitize_error(exc)
             return web.json_response(payload, status=status_code)
         return web.json_response(st, status=200)
+
+    @routes.post("/txpass/products")
+    async def txpass_products(request: Any) -> Any:
+        _body, err_resp = await _parse_json_body(request)
+        if err_resp is not None:
+            return err_resp
+        # The body is ignored: the facilitator address always comes from local config.
+        try:
+            result = await asyncio.to_thread(list_agent_products, http_session=_make_session())
+        except Exception:
+            result = {
+                "products": [],
+                "message": "Could not load the product list from Txpass. Type the product slug instead.",
+            }
+        return web.json_response(result, status=200)
