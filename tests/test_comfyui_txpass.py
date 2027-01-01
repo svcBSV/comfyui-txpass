@@ -808,3 +808,225 @@ def test_non_https_docs_url_stripped(isolated_home: Path) -> None:
 
     st = get_status('example-api', 'default', http_session=HttpDocsTransport())
     assert st['docs_url'] is None
+
+
+# --- 0.3.0 product picker tests ---
+
+
+CATALOG_0_3 = [
+    {
+        'product': 'example-api',
+        'name': 'Example API',
+        'recommended_scopes': [{'method': 'GET', 'pathPattern': '/api/items'}],
+        'delegation': {'allow_delegation': True},
+    },
+    {
+        # No recommended scopes: still agent-usable (full product scope is requested).
+        'product': 'norec-api',
+        'name': 'No Recommendation API',
+        'recommended_scopes': [],
+        'delegation': {'allow_delegation': True},
+    },
+    {
+        'product': 'paid-only-api',
+        'name': 'Paid Only API',
+        'delegation': {'allow_delegation': 'paid_only'},
+    },
+    {
+        # Agents disabled by the publisher: hidden from the picker.
+        'product': 'closed-api',
+        'name': 'Closed API',
+        'delegation': {'allow_delegation': False},
+    },
+    {'product': 'nameless-api'},
+    {'product': '../bad slug', 'name': 'Bad'},
+    {'product': 'example-api', 'name': 'Duplicate'},
+    'not-a-dict',
+]
+
+
+class CatalogTransport(MockTransport):
+    def __init__(self, products: Any = None, status: int = 200, fail: bool = False) -> None:
+        super().__init__()
+        self.products = CATALOG_0_3 if products is None else products
+        self.status = status
+        self.fail = fail
+        self.products_calls = 0
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        if url.endswith('/v1/products'):
+            assert kwargs.get('allow_redirects') is False
+            self.products_calls += 1
+            self.calls.append({'method': method, 'url': url, 'kwargs': kwargs})
+            if self.fail:
+                raise requests.ConnectionError('offline')
+            return FakeResponse(self.status, json_body={'products': self.products})
+        return super().request(method, url, **kwargs)
+
+
+def test_agent_ready_products_filter_and_sorting() -> None:
+    from txpass_comfy.service import agent_ready_products
+
+    got = agent_ready_products(CATALOG_0_3)
+    assert got == [
+        {'slug': 'example-api', 'name': 'Example API'},
+        {'slug': 'nameless-api', 'name': 'nameless-api'},
+        {'slug': 'norec-api', 'name': 'No Recommendation API'},
+        {'slug': 'paid-only-api', 'name': 'Paid Only API'},
+    ]
+
+
+def test_list_agent_products_uses_cache_and_handles_errors() -> None:
+    from txpass_comfy.service import clear_products_cache, list_agent_products
+
+    clear_products_cache()
+    ok = CatalogTransport()
+    res = list_agent_products(http_session=ok)
+    assert [p['slug'] for p in res['products']] == ['example-api', 'nameless-api', 'norec-api', 'paid-only-api']
+    assert res['message'] == ''
+    list_agent_products(http_session=ok)
+    assert ok.products_calls == 1  # served from the 5-minute cache
+
+    clear_products_cache()
+    down = list_agent_products(http_session=CatalogTransport(fail=True))
+    assert down['products'] == []
+    assert 'Type the product slug instead' in down['message']
+
+    clear_products_cache()
+    err = list_agent_products(http_session=CatalogTransport(status=503))
+    assert err['products'] == []
+    assert err['message']
+
+    clear_products_cache()
+    none = list_agent_products(http_session=CatalogTransport(products=[CATALOG_0_3[3]]))
+    assert none['products'] == []
+    assert 'No products' in none['message']
+    clear_products_cache()
+
+
+def test_unknown_product_suggests_close_match(isolated_home: Path) -> None:
+    from txpass_comfy.service import clear_products_cache, connect_agent, suggest_product
+
+    clear_products_cache()
+    from txpass_comfy.service import agent_ready_products
+    products = CATALOG_0_3
+    assert suggest_product('exampl-api', products)['slug'] == 'example-api'
+    assert suggest_product('Example', products)['slug'] == 'example-api'
+    assert suggest_product('Example API', products)['slug'] == 'example-api'
+    assert suggest_product('zzzzzz', products) is None
+    closed = suggest_product('closed-api', products)
+    assert closed is None or closed['slug'] != 'closed-api'
+
+    with pytest.raises(TxpassError) as ei:
+        connect_agent('exampl-api', 'default', http_session=CatalogTransport())
+    assert ei.value.code == 'unknown_product'
+    assert "Did you mean example-api (Example API)?" in ei.value.message
+
+    clear_products_cache()
+    with pytest.raises(TxpassError) as ei2:
+        connect_agent('zzzzzz', 'default', http_session=CatalogTransport())
+    assert ei2.value.code == 'unknown_product'
+    assert 'Did you mean' not in ei2.value.message
+    assert 'product list' in ei2.value.message
+    clear_products_cache()
+
+
+def test_products_route_same_origin_and_payload(isolated_home: Path) -> None:
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from txpass_comfy.routes import register_routes
+    from txpass_comfy.service import clear_products_cache
+
+    clear_products_cache()
+    transport = CatalogTransport()
+
+    async def scenario() -> None:
+        app = web.Application()
+        routes = web.RouteTableDef()
+        register_routes(routes, http_session_factory=lambda: transport)
+        app.add_routes(routes)
+        async with TestClient(TestServer(app)) as client:
+            same_origin = f'http://{client.host}:{client.port}'
+            r = await client.post(
+                '/txpass/products',
+                headers={'Origin': 'https://evil.example', 'Content-Type': 'application/json'},
+                json={},
+            )
+            assert r.status == 403
+            r = await client.post('/txpass/products', headers={'Content-Type': 'application/json'}, json={})
+            assert r.status == 403
+            r = await client.post(
+                '/txpass/products',
+                headers={'Origin': same_origin, 'Content-Type': 'text/plain'},
+                data='{}',
+            )
+            assert r.status == 415
+            assert transport.products_calls == 0
+
+            r = await client.post(
+                '/txpass/products',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'facilitator_url': 'https://attacker.invalid'},
+            )
+            assert r.status == 200
+            data = await r.json()
+            assert set(data.keys()) == {'products', 'message'}
+            assert data['products'][0] == {'slug': 'example-api', 'name': 'Example API'}
+            assert all(set(p.keys()) == {'slug', 'name'} for p in data['products'])
+            assert not any('attacker.invalid' in c['url'] for c in transport.calls)
+
+            transport.fail = True
+            clear_products_cache()
+            r = await client.post(
+                '/txpass/products',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={},
+            )
+            assert r.status == 200
+            data = await r.json()
+            assert data['products'] == []
+            assert 'Type the product slug instead' in data['message']
+
+    asyncio.run(scenario())
+    clear_products_cache()
+
+
+def test_connect_route_unknown_product_message(isolated_home: Path) -> None:
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from txpass_comfy.routes import register_routes
+    from txpass_comfy.service import clear_products_cache
+
+    clear_products_cache()
+    transport = CatalogTransport()
+
+    async def scenario() -> None:
+        app = web.Application()
+        routes = web.RouteTableDef()
+        register_routes(routes, http_session_factory=lambda: transport)
+        app.add_routes(routes)
+        async with TestClient(TestServer(app)) as client:
+            same_origin = f'http://{client.host}:{client.port}'
+            r = await client.post(
+                '/txpass/connect',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'product': 'exampl-api', 'profile': 'default'},
+            )
+            assert r.status == 404
+            data = await r.json()
+            assert data['state'] == 'error'
+            assert 'Did you mean example-api (Example API)?' in data['message']
+
+    asyncio.run(scenario())
+    clear_products_cache()
+
+
+def test_panel_js_has_picker_and_product_stays_string() -> None:
+    js = (PACK_ROOT / 'web' / 'txpass_connect.js').read_text(encoding='utf-8')
+    assert '/txpass/products' in js
+    assert 'txpass-product-picker' in js
+    spec = TxpassConnectAgent.INPUT_TYPES()
+    assert spec['required']['product'][0] == 'STRING'
+    assert 'version = "0.3.0"' in (PACK_ROOT / 'pyproject.toml').read_text(encoding='utf-8')

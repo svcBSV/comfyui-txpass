@@ -9,7 +9,7 @@ Maintained by **Perpetual Data Platforms** (`https://txpass.app`).
 - **Node ID:** `TxpassConnectAgent`
 - **Display name:** `Txpass – Connect Agent`
 - **Inputs:**
-  - `product` (`STRING`, required): product slug on Txpass (for example `imprintai-api`).
+  - `product` (`STRING`, required): product slug on Txpass (for example `imprintai-api`). Choose it from the **Product** list on the Connect panel, or type it. The list shows each product's name with its slug, and only lists products that accept agent sessions. If the list cannot be loaded, type the slug; the publisher of the API can tell you its slug.
   - `profile` (`STRING`, optional, default `default`): lets one machine hold separate agents. Letters, digits, `-` and `_` only.
   - `label` (`STRING`, optional): shown on the Txpass approval screen. Defaults to `ComfyUI / <hostname>`.
 - **Outputs:**
@@ -22,7 +22,7 @@ The facilitator address is intentionally not a node input so a shared workflow c
 
 ### Connect panel (recommended)
 
-1. Add **Txpass – Connect Agent**, enter the `product` slug (for example `imprintai-api`), and connect its `connection` output to a publisher node.
+1. Add **Txpass – Connect Agent**, choose the product from the **Product** list on the panel (or type its `product` slug, for example `imprintai-api`), and connect its `connection` output to a publisher node. If the slug is not found, the panel suggests the closest product when there is a close match.
 2. Click **Connect** on the node panel. The node generates an agent key on your machine (if needed) and starts a connect request for the product's recommended scopes.
 3. Click **Approve** to open the approval link on `txpass.app` in your browser (or use **Copy link** / the selectable link field if your browser does not open automatically). Check that the code matches and approve with your passkey (or optional wallet).
 4. Return to ComfyUI. The panel updates to **Connected ✓** automatically — no queue and no page reload required.
