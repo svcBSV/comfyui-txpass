@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from .errors import TxpassError, TxpassResponse
 from .signing import sign_agent_request_headers
-from .storage import load_state, save_state
+from .storage import load_state, profile_lock, save_state
 
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 STRIPPED_HEADERS = frozenset({"authorization", "cookie", "x-api-key"})
@@ -132,11 +132,12 @@ class TxpassConnection:
             _status["expires_at"] = None
             _status["message"] = reason
             if _state_dir is not None:
-                saved = load_state(_state_dir)
-                saved.pop("membership", None)
-                saved.pop("pending", None)
-                saved["last_outcome"] = "removed"
-                save_state(_state_dir, saved)
+                with profile_lock(_state_dir, create_dir=True):
+                    saved = load_state(_state_dir)
+                    saved.pop("membership", None)
+                    saved.pop("pending", None)
+                    saved["last_outcome"] = "removed"
+                    save_state(_state_dir, saved)
 
         def _get_status() -> dict[str, Any]:
             return dict(_status)
