@@ -8,12 +8,14 @@ POSIX systems. Writes are atomic and never overwrite an existing key silently.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import secrets
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -27,6 +29,75 @@ from .signing import (
 SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 KEY_FILENAME = "agent-key.pem"
 STATE_FILENAME = "state.json"
+LOCK_FILENAME = ".txpass.lock"
+
+_LOCKS_GUARD = threading.Lock()
+_PROFILE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_thread_lock(directory: Path) -> threading.RLock:
+    key = str(directory.resolve())
+    with _LOCKS_GUARD:
+        lock = _PROFILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PROFILE_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def profile_lock(directory: Path, *, create_dir: bool = False) -> Iterator[None]:
+    """Acquire an in-process and cross-process lock for a (product, profile) directory."""
+    tlock = _get_thread_lock(directory)
+    with tlock:
+        if create_dir:
+            ensure_profile_dir(directory)
+        if not directory.exists():
+            yield
+            return
+
+        lock_path = directory / LOCK_FILENAME
+        fd: int | None = None
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+            _chmod_if_posix(lock_path, 0o600)
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    if os.name == "posix":
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def validate_slug(value: str, field_name: str) -> str:
@@ -83,6 +154,20 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def load_existing_key(directory: Path) -> ec.EllipticCurvePrivateKey | None:
+    """Load an existing key if present, without creating a new one."""
+    key_path = directory / KEY_FILENAME
+    if not key_path.exists():
+        return None
+    try:
+        return load_private_key_pem(key_path.read_bytes())
+    except Exception as exc:
+        raise TxpassError(
+            "key_corrupt",
+            "Existing agent key could not be read; remove the corrupt key file to reset.",
+        ) from exc
+
+
 def load_or_create_key(directory: Path) -> ec.EllipticCurvePrivateKey:
     """Load existing key or create a new one atomically.
 
@@ -96,7 +181,7 @@ def load_or_create_key(directory: Path) -> ec.EllipticCurvePrivateKey:
         except Exception as exc:
             raise TxpassError(
                 "key_corrupt",
-                f"Existing agent key at {key_path} could not be read; remove it manually to reset.",
+                "Existing agent key could not be read; remove the corrupt key file to reset.",
             ) from exc
 
     key = generate_private_key()
@@ -133,5 +218,5 @@ def load_state(directory: Path) -> dict[str, Any]:
 
 
 def save_state(directory: Path, state: dict[str, Any]) -> None:
-    payload = json.dumps(state, indent=2, sort_keys=True).encode("utf-8")
+    payload = json.dumps(state, indent=2, sort_keys=True).encode("utf-8") + b"\n"
     atomic_write_bytes(directory / STATE_FILENAME, payload)

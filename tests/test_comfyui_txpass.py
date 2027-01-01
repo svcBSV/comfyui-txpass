@@ -435,3 +435,376 @@ def test_pack_source_has_no_subprocess_eval_or_exec() -> None:
                 assert node.module.split('.')[0] not in forbidden_imports, py_file
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 assert node.func.id not in forbidden_calls, py_file
+
+
+# --- 0.2.0 Connect button, routes, locking, reset, and Fix 1 tests ---
+
+def test_web_directory_exported_and_extension_safe() -> None:
+    spec = importlib.util.spec_from_file_location(
+        'comfyui_txpass_root_web',
+        PACK_ROOT / '__init__.py',
+        submodule_search_locations=[str(PACK_ROOT)],
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['comfyui_txpass_root_web'] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop('comfyui_txpass_root_web', None)
+    assert getattr(mod, 'WEB_DIRECTORY', None) == './web'
+    js_path = PACK_ROOT / 'web' / 'txpass_connect.js'
+    assert js_path.is_file()
+    js_text = js_path.read_text(encoding='utf-8')
+    assert 'app.registerExtension' in js_text
+    assert 'eval(' not in js_text
+    assert 'innerHTML' not in js_text
+
+
+def test_fix1_nested_admission_id_preferred_over_policy_id(isolated_home: Path) -> None:
+    from txpass_comfy.service import clear_products_cache
+
+    clear_products_cache()
+
+    class NestedAdmissionTransport(MockTransport):
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            if '/v1/connect/requests/' in url and method == 'GET' and self.connect_status == 'approved':
+                return FakeResponse(
+                    200,
+                    json_body={
+                        'id': url.rsplit('/', 1)[-1],
+                        'status': 'approved',
+                        'membership': {
+                            'issuer': self.issuer_key,
+                            'policy_id': self.policy_id,
+                            'admission': {'id': 'adm_nested_9999', 'status': 'active'},
+                            'scope': self.granted_scope,
+                            'expires_at': 2_000_086_400,
+                        },
+                    },
+                )
+            return super().request(method, url, **kwargs)
+
+    transport = NestedAdmissionTransport()
+    node = TxpassConnectAgent()
+    now = lambda: 2_000_000_000
+
+    node.connect('example-api', _http_session=transport, _now_fn=now)
+    transport.connect_status = 'approved'
+    conn, _ = node.connect('example-api', _http_session=transport, _now_fn=now)
+    assert conn.status()['state'] == 'ready'
+
+    ic = TxpassConnectAgent.IS_CHANGED('example-api', 'default')
+    assert ic == 'ready:example-api:default:adm_nested_9999'
+    assert transport.policy_id not in ic
+
+
+def test_concurrent_connect_locked_per_profile(isolated_home: Path) -> None:
+    import threading
+    import time as _time
+    from txpass_comfy.service import clear_products_cache, connect_agent
+
+    clear_products_cache()
+
+    class SlowConnectTransport(MockTransport):
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            if url.endswith('/v1/connect/requests') and method == 'POST':
+                _time.sleep(0.05)
+            return super().request(method, url, **kwargs)
+
+    transport = SlowConnectTransport()
+    now = lambda: 2_000_000_000
+    results: list[dict[str, Any]] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            r = connect_agent('example-api', 'default', http_session=transport, now_fn=now)
+            results.append(r.status)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert len(results) == 4
+    # Only ONE connect request should have been created across all concurrent callers
+    assert transport.request_counter == 1
+    urls = {r['approval_url'] for r in results}
+    assert urls == {'https://txpass.app/account/connect?r=req_0001'}
+
+
+def test_reset_forgets_membership_pending_and_pin_but_keeps_key(isolated_home: Path) -> None:
+    from txpass_comfy.service import clear_products_cache, connect_agent, get_status, reset_connection
+
+    clear_products_cache()
+    transport = MockTransport()
+    now = lambda: 2_000_000_000
+
+    connect_agent('example-api', 'default', http_session=transport, now_fn=now)
+    transport.connect_status = 'approved'
+    res = connect_agent('example-api', 'default', http_session=transport, now_fn=now)
+    assert res.status['state'] == 'ready'
+
+    d = profile_dir('example-api', 'default')
+    key_before = (d / KEY_FILENAME).read_bytes()
+
+    reset_st = reset_connection('example-api', 'default', http_session=transport)
+    assert reset_st['state'] == 'not_connected'
+    assert 'does not remove the agent in Txpass' in reset_st['message']
+
+    # Key is kept untouched
+    assert (d / KEY_FILENAME).read_bytes() == key_before
+
+    # Status is now not_connected and never mints a session
+    st = get_status('example-api', 'default', http_session=transport, now_fn=now)
+    assert st['state'] == 'not_connected'
+    assert not any(c['url'].endswith('/v1/session') for c in transport.calls)
+
+    # Can now connect and approve with a DIFFERENT Txpass identity (pin was cleared)
+    transport.connect_status = 'pending'
+    res2 = connect_agent('example-api', 'default', http_session=transport, now_fn=now, start_new_on_terminal=True)
+    assert res2.status['state'] == 'pending'
+    transport.issuer_key = '03' + 'cc' * 32
+    transport.connect_status = 'approved'
+    res3 = connect_agent('example-api', 'default', http_session=transport, now_fn=now)
+    assert res3.status['state'] == 'ready'
+
+
+def test_routes_security_origin_content_type_no_secrets_and_docs_url(isolated_home: Path) -> None:
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from txpass_comfy.routes import register_routes
+    from txpass_comfy.service import clear_products_cache
+
+    clear_products_cache()
+
+    class DocsAndRetryTransport(MockTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.docs_url = 'https://docs.example.com/setup#comfyui'
+            self.poll_status_code = 200
+            self.retry_after: str | None = None
+
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            if url.endswith('/v1/products'):
+                return FakeResponse(
+                    200,
+                    json_body={
+                        'products': [
+                            {
+                                'product': 'example-api',
+                                'docs_url': self.docs_url,
+                                'recommended_scopes': self.granted_scope,
+                                'api_origins': ['https://api.example.com'],
+                            }
+                        ]
+                    },
+                )
+            if url.endswith('/v1/connect/requests') and method == 'POST':
+                resp = super().request(method, url, **kwargs)
+                body = resp.json()
+                body['interval'] = 4
+                return FakeResponse(201, json_body=body)
+            if '/v1/connect/requests/' in url and method == 'GET':
+                if self.poll_status_code == 429:
+                    return FakeResponse(
+                        429,
+                        json_body={'error': 'rate_limited'},
+                        headers={'Retry-After': self.retry_after or '12'},
+                    )
+                resp = super().request(method, url, **kwargs)
+                hdrs = {'Retry-After': self.retry_after} if self.retry_after else {}
+                return FakeResponse(resp.status_code, json_body=resp.json(), headers=hdrs)
+            return super().request(method, url, **kwargs)
+
+    transport = DocsAndRetryTransport()
+    now = lambda: 2_000_000_000
+
+    async def scenario() -> None:
+        app = web.Application()
+        routes = web.RouteTableDef()
+        register_routes(routes, http_session_factory=lambda: transport, now_fn=now)
+        app.add_routes(routes)
+
+        async with TestClient(TestServer(app)) as client:
+            same_origin = f'http://{client.host}:{client.port}'
+
+            # 1. Cross-origin rejected (403)
+            r_cross = await client.post(
+                '/txpass/status',
+                headers={'Origin': 'https://evil.example', 'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_cross.status == 403
+
+            # 2. Null origin rejected (403)
+            r_null = await client.post(
+                '/txpass/status',
+                headers={'Origin': 'null', 'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_null.status == 403
+
+            # 3. Missing Origin + Referer rejected (403)
+            r_no_orig = await client.post(
+                '/txpass/status',
+                headers={'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_no_orig.status == 403
+
+            # 4. Sec-Fetch-Site: cross-site rejected (403)
+            r_sfs = await client.post(
+                '/txpass/status',
+                headers={
+                    'Origin': same_origin,
+                    'Sec-Fetch-Site': 'cross-site',
+                    'Content-Type': 'application/json',
+                },
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_sfs.status == 403
+
+            # 5. Wrong Content-Type rejected (415)
+            r_ctype = await client.post(
+                '/txpass/status',
+                headers={'Origin': same_origin, 'Content-Type': 'text/plain'},
+                data='{"product":"example-api"}',
+            )
+            assert r_ctype.status == 415
+
+            # 6. Invalid slug rejected (400)
+            r_bad_slug = await client.post(
+                '/txpass/connect',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'product': '../evil', 'profile': 'default'},
+            )
+            assert r_bad_slug.status == 400
+
+            # 7. Same-origin status returns not_connected + https docs_url, ignores facilitator_url
+            r_st0 = await client.post(
+                '/txpass/status',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={
+                    'product': 'example-api',
+                    'profile': 'default',
+                    'facilitator_url': 'https://attacker.invalid',
+                },
+            )
+            assert r_st0.status == 200
+            d0 = await r_st0.json()
+            assert set(d0.keys()) == {'state', 'approval_url', 'user_code', 'expires_at', 'interval', 'docs_url', 'message'}
+            assert d0['state'] == 'not_connected'
+            assert d0['docs_url'] == 'https://docs.example.com/setup#comfyui'
+            assert not any('attacker.invalid' in c['url'] for c in transport.calls)
+
+            # 8. Connect starts pending request with interval
+            r_conn = await client.post(
+                '/txpass/connect',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default', 'label': 'My PC'},
+            )
+            assert r_conn.status == 200
+            dc = await r_conn.json()
+            assert dc['state'] == 'pending'
+            assert dc['user_code'] == 'ABCD-EFGH'
+            assert dc['approval_url'] == 'https://txpass.app/account/connect?r=req_0001'
+            assert dc['interval'] == 4
+            assert dc['docs_url'] == 'https://docs.example.com/setup#comfyui'
+
+            # 9. Poll respects Retry-After on 429
+            transport.poll_status_code = 429
+            transport.retry_after = '15'
+            r_429 = await client.post(
+                '/txpass/status',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_429.status == 200
+            d429 = await r_429.json()
+            assert d429['state'] == 'pending'
+            assert d429['interval'] == 15
+
+            # 10. Approval transitions to ready; subsequent status reads saved state only (no /v1/session)
+            transport.poll_status_code = 200
+            transport.retry_after = None
+            transport.connect_status = 'approved'
+            r_appr = await client.post(
+                '/txpass/status',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_appr.status == 200
+            da = await r_appr.json()
+            assert da['state'] == 'ready'
+
+            calls_before = len(transport.calls)
+            r_ready = await client.post(
+                '/txpass/status',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_ready.status == 200
+            dr = await r_ready.json()
+            assert dr['state'] == 'ready'
+            assert len(transport.calls) == calls_before
+            assert not any(c['url'].endswith('/v1/session') for c in transport.calls)
+
+            # 11. No secrets or file paths in any response
+            d_path = str(profile_dir('example-api', 'default'))
+            key_text = (profile_dir('example-api', 'default') / KEY_FILENAME).read_text(encoding='utf-8')
+            for payload in (d0, dc, d429, da, dr):
+                raw = json.dumps(payload)
+                assert d_path not in raw
+                assert str(isolated_home) not in raw
+                assert 'BEGIN PRIVATE KEY' not in raw
+                assert key_text[:40] not in raw
+                assert transport.session_token not in raw
+                assert transport.issuer_key not in raw
+                assert transport.policy_id not in raw
+
+            # 12. Reset via route clears connection and keeps key
+            r_rst = await client.post(
+                '/txpass/reset',
+                headers={'Origin': same_origin, 'Content-Type': 'application/json'},
+                json={'product': 'example-api', 'profile': 'default'},
+            )
+            assert r_rst.status == 200
+            drst = await r_rst.json()
+            assert drst['state'] == 'not_connected'
+            assert 'does not remove the agent in Txpass' in drst['message']
+
+    asyncio.run(scenario())
+
+
+def test_non_https_docs_url_stripped(isolated_home: Path) -> None:
+    from txpass_comfy.service import clear_products_cache, get_status
+
+    clear_products_cache()
+
+    class HttpDocsTransport(MockTransport):
+        def request(self, method: str, url: str, **kwargs: Any) -> Any:
+            if url.endswith('/v1/products'):
+                return FakeResponse(
+                    200,
+                    json_body={
+                        'products': [
+                            {
+                                'product': 'example-api',
+                                'docs_url': 'http://insecure.example.com/docs',
+                                'recommended_scopes': self.granted_scope,
+                                'api_origins': ['https://api.example.com'],
+                            }
+                        ]
+                    },
+                )
+            return super().request(method, url, **kwargs)
+
+    st = get_status('example-api', 'default', http_session=HttpDocsTransport())
+    assert st['docs_url'] is None

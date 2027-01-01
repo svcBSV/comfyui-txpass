@@ -10,8 +10,8 @@
         160
       ],
       "size": [
-        340,
-        120
+        360,
+        260
       ],
       "flags": {},
       "order": 0,
@@ -43,7 +43,7 @@
   "groups": [],
   "config": {},
   "extra": {
-    "notes": "Example workflow: connect the TXPASS_CONNECTION output to any publisher node that supports Txpass."
+    "notes": "Example workflow: click Connect on the Txpass node, approve in your browser, then connect the TXPASS_CONNECTION output to any publisher node that supports Txpass."
   },
   "version": 0.4
 }

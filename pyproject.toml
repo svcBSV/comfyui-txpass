@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-txpass"
 description = "Publisher-neutral Txpass agent connection node for ComfyUI workflows (delegated passkey-approved sessions, no API keys in workflows)."
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

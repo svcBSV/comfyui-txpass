@@ -20,11 +20,18 @@ The facilitator address is intentionally not a node input so a shared workflow c
 
 ## How it works
 
-1. Add **Txpass – Connect Agent** and connect its `connection` output to a publisher node.
-2. Queue the workflow once. The node generates an agent key on your machine, starts a connect request for the product's recommended scopes, prints an approval link and code to the ComfyUI console, and returns a `pending` connection (without blocking).
-3. Open the link on `txpass.app`, check that the code matches, and approve with your passkey (or optional wallet).
-4. Queue the workflow again. The node saves the approved membership and returns a `ready` connection.
-5. You can remove the agent at any time on `https://txpass.app/account`; the pack verifies sessions with Txpass before every write, so removal stops the next write immediately.
+### Connect panel (recommended)
+
+1. Add **Txpass – Connect Agent**, enter the `product` slug (for example `imprintai-api`), and connect its `connection` output to a publisher node.
+2. Click **Connect** on the node panel. The node generates an agent key on your machine (if needed) and starts a connect request for the product's recommended scopes.
+3. Click **Approve** to open the approval link on `txpass.app` in your browser (or use **Copy link** / the selectable link field if your browser does not open automatically). Check that the code matches and approve with your passkey (or optional wallet).
+4. Return to ComfyUI. The panel updates to **Connected ✓** automatically — no queue and no page reload required.
+5. Queue your workflow.
+6. Use **Setup help** for product-specific setup steps, **Manage agents** to review or remove agents on `https://txpass.app/account`, or **Reset** to forget the saved connection, pending request, and pinned identity on this machine (keeping the agent key; Reset does not remove the agent in Txpass).
+
+### Queue fallback (headless or scripted runs)
+
+If you queue a workflow before connecting, the node starts a connect request, prints the approval link and code to the ComfyUI console, and returns a `pending` connection without blocking. Approve the link, then queue again.
 
 ## Key storage
 
@@ -44,7 +51,7 @@ Publisher nodes do not need to import any Txpass code. Accept an optional `TXPAS
 
 ## Limits
 
-These rules prevent accidents, not hostile code. Any installed ComfyUI node can run code and read files as that user. Anyone who can use a shared ComfyUI can use its connected agent until it is removed. Users should install only packs they trust.
+These rules prevent accidents, not hostile code. Any installed ComfyUI node can run code and read files as that user. Anyone who can use a shared ComfyUI can use, start, or reset its connected agent until it is removed in Txpass. Users should install only packs they trust.
 
 ## Requirements
 
